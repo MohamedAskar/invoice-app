@@ -41,8 +41,17 @@ export function EditExpense() {
     if (!id) return;
     try {
       await updateExpense(id, input, receipt);
-      if (remember && input.status === 'booked' && expense?.source === 'gmail') await rememberVendor(id, 'always_include');
-      toast({ title: input.status === 'booked' ? 'Expense booked' : 'Saved for review' });
+      if (remember && input.status === 'booked' && expense?.source === 'gmail' && expense.status === 'needs_review') {
+        await rememberVendor(id, 'always_include');
+      }
+      toast({
+        title:
+          expense?.status === 'booked'
+            ? 'Expense updated'
+            : input.status === 'booked'
+              ? 'Expense booked'
+              : 'Saved for review',
+      });
       navigate('/expenses');
     } catch (saveError) {
       toast({ title: 'Could not save expense', description: saveError instanceof Error ? saveError.message : 'Please try again.', variant: 'destructive' });

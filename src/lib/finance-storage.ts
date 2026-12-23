@@ -403,11 +403,19 @@ export async function saveExpense(input: ExpenseInput, id?: string): Promise<Exp
 
   const currentStatus = await getExpenseStatus(id);
   if (!currentStatus) throw new FinanceStorageError('The expense was not found.', 'expense_not_found');
-  if (currentStatus !== 'needs_review') throw new FinancialRecordImmutableError();
+  if (currentStatus === 'voided') throw new FinancialRecordImmutableError();
+  if (currentStatus === 'booked' && input.status !== 'booked') {
+    throw new FinancialRecordImmutableError('Booked expenses cannot return to review.');
+  }
+
+  const updatePayload =
+    currentStatus === 'booked'
+      ? (({ gmail_review_confirmed: _ignored, ...rest }) => rest)(payload)
+      : payload;
 
   const { data, error } = await supabase
     .from('expenses')
-    .update(payload)
+    .update(updatePayload)
     .eq('id', id)
     .select(EXPENSE_SELECT)
     .maybeSingle();

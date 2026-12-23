@@ -115,13 +115,19 @@ export const useExpenses = create<ExpensesStore>((set, get) => ({
   updateExpense: async (id, input, receipt) => {
     set({ busy: true, error: undefined });
     try {
-      let expense = await saveExpense(reviewInput(input), id);
-      if (receipt) {
-        await uploadExpenseDocument(receipt, id);
-        expense = await refreshExpense(id, expense);
-      }
-      if (input.status === 'booked') {
+      const existing = get().getExpense(id);
+      let expense: Expense;
+      if (existing?.status === 'booked') {
         expense = await saveExpense({ ...input, status: 'booked', currency: 'EUR' }, id);
+      } else {
+        expense = await saveExpense(reviewInput(input), id);
+        if (receipt) {
+          await uploadExpenseDocument(receipt, id);
+          expense = await refreshExpense(id, expense);
+        }
+        if (input.status === 'booked') {
+          expense = await saveExpense({ ...input, status: 'booked', currency: 'EUR' }, id);
+        }
       }
       set((state) => ({
         expenses: state.expenses.map((candidate) => candidate.id === id ? expense : candidate),

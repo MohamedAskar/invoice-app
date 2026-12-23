@@ -119,4 +119,31 @@ describe('useExpenses document lifecycle', () => {
       document: { id: 'document-1', storagePath: 'owner/expense-1/original.pdf' },
     }]);
   });
+
+  it('updates a booked expense directly without transitioning through needs_review', async () => {
+    const booked = { ...expense(), status: 'booked' as const };
+    const updated = { ...booked, vendor: 'Figma Inc', notes: 'Corrected category' };
+    useExpenses.setState({ expenses: [booked] });
+    storage.saveExpense.mockResolvedValue(updated);
+
+    const result = await useExpenses.getState().updateExpense('expense-1', {
+      vendor: 'Figma Inc',
+      category: 'software',
+      expenseDate: '2026-01-01',
+      netAmount: 10,
+      vatAmount: 1.9,
+      grossAmount: 11.9,
+      notes: 'Corrected category',
+      currency: 'EUR',
+      status: 'booked',
+    });
+
+    expect(storage.saveExpense).toHaveBeenCalledTimes(1);
+    expect(storage.saveExpense).toHaveBeenCalledWith(
+      expect.objectContaining({ vendor: 'Figma Inc', status: 'booked' }),
+      'expense-1'
+    );
+    expect(result.vendor).toBe('Figma Inc');
+    expect(useExpenses.getState().getExpense('expense-1')?.vendor).toBe('Figma Inc');
+  });
 });

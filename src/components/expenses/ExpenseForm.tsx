@@ -69,7 +69,8 @@ export function ExpenseForm({ expense, initialStatus = 'needs_review', onSave, b
   const [submitError, setSubmitError] = useState<string>();
   const [confirmed, setConfirmed] = useState(false);
   const gmail = expense?.source === 'gmail';
-  const immutable = expense?.status === 'booked' || expense?.status === 'voided';
+  const isBooked = expense?.status === 'booked';
+  const immutable = expense?.status === 'voided';
   const existingDocumentCount = expense?.documents.length ?? 0;
   const form = useForm<ExpenseFormValues>({
     resolver: zodResolver(expenseSchema),
@@ -89,7 +90,7 @@ export function ExpenseForm({ expense, initialStatus = 'needs_review', onSave, b
     !receipt && !existingDocumentCount ? 'receipt' : null,
     gmail && !values.vendorInvoiceNumber.trim() ? 'invoice or receipt number' : null,
     gmail && !values.paidDate ? 'paid date' : null,
-    gmail && !confirmed ? 'confirmation of document fields' : null,
+    gmail && !isBooked && !confirmed ? 'confirmation of document fields' : null,
     gmail && Number(values.grossAmount) <= 0 ? 'gross amount' : null,
     Math.abs(Math.round(Number(values.netAmount) * 100) + Math.round(Number(values.vatAmount) * 100) - Math.round(Number(values.grossAmount) * 100)) > 1 ? 'matching net + VAT = gross (within €0.01)' : null,
   ].filter(Boolean) as string[];
@@ -116,7 +117,7 @@ export function ExpenseForm({ expense, initialStatus = 'needs_review', onSave, b
         netAmount: Number(values.netAmount),
         vatAmount: Number(values.vatAmount),
         grossAmount: Number(values.grossAmount),
-        ...(gmail ? { gmailReviewConfirmed: confirmed } : {}),
+        ...(gmail && !isBooked ? { gmailReviewConfirmed: confirmed } : {}),
         notes: values.notes.trim() || undefined,
         currency: 'EUR',
         status,
@@ -134,7 +135,7 @@ export function ExpenseForm({ expense, initialStatus = 'needs_review', onSave, b
         <LockKeyhole className="h-4 w-4" />
         <AlertTitle>This expense is read-only</AlertTitle>
         <AlertDescription>
-          {expense.status === 'booked' ? 'Booked expenses are locked for tax records.' : 'Voided expenses cannot be changed.'}
+          Voided expenses cannot be changed.
         </AlertDescription>
       </Alert>
     );
@@ -142,10 +143,19 @@ export function ExpenseForm({ expense, initialStatus = 'needs_review', onSave, b
 
   return (
     <form className="space-y-6" onSubmit={(event) => event.preventDefault()} noValidate>
+      {isBooked && (
+        <Alert>
+          <AlertTriangle className="h-4 w-4" />
+          <AlertTitle>Editing a booked expense</AlertTitle>
+          <AlertDescription>
+            This expense is already booked for tax records. Updating its fields will change your finance totals and future tax exports; original receipts remain locked.
+          </AlertDescription>
+        </Alert>
+      )}
       <section className="rounded-lg border bg-card p-5 sm:p-6">
         <div className="mb-5">
-          <h1 className="text-xl font-semibold tracking-tight">{expense ? 'Review expense' : 'Add an expense'}</h1>
-          <p className="mt-1 text-sm text-muted-foreground">{initialStatus === 'needs_review' ? 'Store each cost in EUR with its supporting receipt.' : 'Check each amount before booking this expense.'}</p>
+          <h1 className="text-xl font-semibold tracking-tight">{isBooked ? 'Edit booked expense' : expense ? 'Review expense' : 'Add an expense'}</h1>
+          <p className="mt-1 text-sm text-muted-foreground">{isBooked ? 'Correct vendor, category, dates, amounts, or notes while keeping original receipts locked.' : initialStatus === 'needs_review' ? 'Store each cost in EUR with its supporting receipt.' : 'Check each amount before booking this expense.'}</p>
         </div>
 
         <div className="grid gap-4 sm:grid-cols-2">
@@ -197,7 +207,8 @@ export function ExpenseForm({ expense, initialStatus = 'needs_review', onSave, b
             <Label htmlFor="receipt">Receipt or invoice</Label>
             {existingDocumentCount ? (
               <p className="rounded-lg border bg-muted/40 px-3 py-2 text-sm text-muted-foreground">
-                {existingDocumentCount} document{existingDocumentCount === 1 ? '' : 's'} attached. Manage files in Receipt evidence.
+                {existingDocumentCount} document{existingDocumentCount === 1 ? '' : 's'} attached.{' '}
+                {isBooked ? 'Original receipts remain locked after booking.' : 'Manage files in Receipt evidence.'}
               </p>
             ) : <>
               <Input id="receipt" type="file" accept="application/pdf,image/jpeg,image/png" onChange={(event) => setReceipt(event.target.files?.[0])} />
@@ -207,8 +218,8 @@ export function ExpenseForm({ expense, initialStatus = 'needs_review', onSave, b
         </div>
       </section>
 
-      {gmail && <label className="flex items-start gap-3 text-sm"><input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)} />I confirmed the vendor, invoice number, document date, paid date, category, net, VAT and gross against these documents.</label>}
-      {missingFields.length > 0 && <p className="text-sm text-muted-foreground">Before booking, add: {missingFields.join(', ')}.</p>}
+      {gmail && !isBooked && <label className="flex items-start gap-3 text-sm"><input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)} />I confirmed the vendor, invoice number, document date, paid date, category, net, VAT and gross against these documents.</label>}
+      {missingFields.length > 0 && <p className="text-sm text-muted-foreground">{isBooked ? 'Before saving, fix:' : 'Before booking, add:'} {missingFields.join(', ')}.</p>}
 
       {(submitError || (form.formState.isSubmitted && missingFields.length > 0)) && (
         <Alert variant="destructive">
@@ -219,12 +230,20 @@ export function ExpenseForm({ expense, initialStatus = 'needs_review', onSave, b
       )}
 
       <div className="flex flex-wrap justify-end gap-3 border-t pt-5">
-        <Button type="button" variant="outline" onClick={() => void submit('needs_review')} disabled={busy}>
-          <FileUp /> Save for review
-        </Button>
-        <Button type="button" onClick={() => void submit('booked')} disabled={busy || missingFields.length > 0}>
-          {busy ? 'Saving…' : 'Book expense'}
-        </Button>
+        {isBooked ? (
+          <Button type="button" onClick={() => void submit('booked')} disabled={busy || missingFields.length > 0}>
+            {busy ? 'Saving…' : 'Save changes'}
+          </Button>
+        ) : (
+          <>
+            <Button type="button" variant="outline" onClick={() => void submit('needs_review')} disabled={busy}>
+              <FileUp /> Save for review
+            </Button>
+            <Button type="button" onClick={() => void submit('booked')} disabled={busy || missingFields.length > 0}>
+              {busy ? 'Saving…' : 'Book expense'}
+            </Button>
+          </>
+        )}
       </div>
     </form>
   );

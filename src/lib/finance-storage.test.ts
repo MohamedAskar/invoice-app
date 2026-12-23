@@ -113,9 +113,78 @@ describe('finance storage validation', () => {
     );
   });
 
-  it('refuses to edit a booked expense before sending an update', async () => {
-    supabaseMock.from.mockReturnValue(statusQuery('booked'));
+  it('allows updating fields on a booked expense while omitting gmail_review_confirmed', async () => {
+    const updatedRow = {
+      id: 'e1',
+      vendor: 'Figma Inc',
+      vendor_invoice_number: 'FIG-1',
+      net_amount: '10.00',
+      vat_amount: '1.90',
+      gross_amount: '11.90',
+      expense_date: '2026-01-05',
+      paid_date: '2026-01-06',
+      category: 'software',
+      description: 'Updated description',
+      currency: 'EUR',
+      status: 'booked',
+      source: 'gmail',
+      notes: null,
+      created_at: '2026-01-05T00:00:00Z',
+      updated_at: '2026-01-06T00:00:00Z',
+      expense_documents: [],
+    };
+    const update = vi.fn().mockReturnValue({
+      eq: () => ({
+        select: () => ({
+          maybeSingle: () => Promise.resolve({ data: updatedRow, error: null }),
+        }),
+      }),
+    });
+    supabaseMock.from
+      .mockReturnValueOnce(statusQuery('booked'))
+      .mockReturnValueOnce({ update });
 
+    const saved = await saveExpense(
+      {
+        vendor: 'Figma Inc',
+        vendorInvoiceNumber: 'FIG-1',
+        category: 'software',
+        description: 'Updated description',
+        expenseDate: '2026-01-05',
+        paidDate: '2026-01-06',
+        netAmount: 10,
+        vatAmount: 1.9,
+        grossAmount: 11.9,
+        gmailReviewConfirmed: false,
+        currency: 'EUR',
+        status: 'booked',
+      },
+      'e1'
+    );
+
+    expect(saved.vendor).toBe('Figma Inc');
+    expect(update).toHaveBeenCalledWith(expect.objectContaining({ vendor: 'Figma Inc', status: 'booked' }));
+    expect(update.mock.calls[0][0]).not.toHaveProperty('gmail_review_confirmed');
+  });
+
+  it('refuses to downgrade a booked expense to review or edit a voided expense', async () => {
+    supabaseMock.from.mockReturnValueOnce(statusQuery('booked'));
+    await expect(
+      saveExpense(
+        {
+          vendor: 'Figma',
+          category: 'software',
+          expenseDate: '2026-01-05',
+          netAmount: 10,
+          vatAmount: 1.9,
+          currency: 'EUR',
+          status: 'needs_review',
+        },
+        'e1'
+      )
+    ).rejects.toMatchObject({ code: 'financial_record_immutable' });
+
+    supabaseMock.from.mockReturnValueOnce(statusQuery('voided'));
     await expect(
       saveExpense(
         {
