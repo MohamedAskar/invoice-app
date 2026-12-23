@@ -4,6 +4,7 @@ import { Invoice } from '@/types/invoice';
 const storageMock = vi.hoisted(() => ({
   deleteInvoice: vi.fn(),
   getInvoices: vi.fn(),
+  markInvoiceAsPaid: vi.fn(),
   saveInvoice: vi.fn(),
 }));
 
@@ -50,9 +51,32 @@ describe('useInvoices persistence', () => {
     expect(useInvoices.getState().invoices).toEqual([legacyPending]);
   });
 
+  it('marks an overdue archived invoice paid via payment-only update', async () => {
+    storageMock.getInvoices.mockResolvedValue([
+      { ...legacyPending, pdfStoragePath: 'user/invoice-1/abc.pdf', pdfSha256: 'a'.repeat(64) },
+    ]);
+    storageMock.markInvoiceAsPaid.mockResolvedValue(undefined);
+
+    await useInvoices.getState().loadInvoices();
+    expect(useInvoices.getState().invoices[0]).toMatchObject({ status: 'overdue', persistedStatus: 'pending' });
+
+    await useInvoices.getState().markAsPaid(legacyPending.id);
+
+    expect(storageMock.markInvoiceAsPaid).toHaveBeenCalledWith(
+      legacyPending.id,
+      expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/)
+    );
+    expect(storageMock.saveInvoice).not.toHaveBeenCalled();
+    expect(useInvoices.getState().invoices[0]).toMatchObject({
+      status: 'paid',
+      persistedStatus: 'paid',
+      paidDate: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
+    });
+  });
+
   it('does not mark an invoice paid locally when persistence fails', async () => {
     useInvoices.setState({ invoices: [legacyPending] });
-    storageMock.saveInvoice.mockRejectedValue(new Error('database rejected paid transition'));
+    storageMock.markInvoiceAsPaid.mockRejectedValue(new Error('database rejected paid transition'));
 
     await expect(useInvoices.getState().markAsPaid(legacyPending.id)).rejects.toThrow(
       'database rejected paid transition'

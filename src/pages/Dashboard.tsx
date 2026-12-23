@@ -13,6 +13,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { useExpenses } from '@/hooks/useExpenses';
 import { FinancePeriod, useFinanceDashboard } from '@/hooks/useFinanceDashboard';
 import { useInvoices } from '@/hooks/useInvoices';
+import { toast } from '@/hooks/use-toast';
 import { formatCurrency, formatDate } from '@/lib/formatting';
 import { InvoiceStatus } from '@/types/invoice';
 
@@ -69,6 +70,16 @@ export function Dashboard() {
   const isLoading = loadingDashboard || expensesLoading;
   const hasLoadError = errors.length > 0;
 
+  const handleMarkAsPaid = async (id: string) => {
+    try {
+      await markAsPaid(id);
+      toast({ title: 'Success', description: 'Invoice marked as paid' });
+    } catch (error) {
+      console.error('Mark as paid error:', error);
+      toast({ title: 'Error', description: 'Failed to mark invoice as paid', variant: 'destructive' });
+    }
+  };
+
   return (
     <div className="space-y-8">
       <div className="flex flex-wrap items-end justify-between gap-4 border-b pb-6">
@@ -84,7 +95,7 @@ export function Dashboard() {
           {recentInvoices.length === 0 ? (
             <div className="flex flex-col items-center justify-center py-16"><div className="mb-4 flex h-16 w-16 items-center justify-center rounded-full bg-muted"><FileText className="h-8 w-8 text-muted-foreground" /></div><CardTitle className="mb-2">No invoices yet</CardTitle><CardDescription className="mb-4 text-center">Create your first invoice to get started.</CardDescription><Button asChild className="rounded-lg"><Link to="/invoices/new"><Plus className="h-4 w-4" />Create invoice</Link></Button></div>
           ) : (
-            <Table><TableHeader><TableRow><TableHead>Invoice</TableHead><TableHead>Client</TableHead><TableHead>Date</TableHead><TableHead>Amount</TableHead><TableHead>Status</TableHead><TableHead className="text-right">Actions</TableHead></TableRow></TableHeader><TableBody>{recentInvoices.map((invoice) => <TableRow key={invoice.id}><TableCell className="font-medium">{invoice.invoiceNumber}</TableCell><TableCell>{invoice.client.name}</TableCell><TableCell>{formatDate(invoice.date)}</TableCell><TableCell>{formatCurrency(invoice.total)}</TableCell><TableCell><Badge variant={statusVariants[invoice.status]} className="rounded-md">{statusLabels[invoice.status]}</Badge></TableCell><TableCell className="text-right"><DropdownMenu><DropdownMenuTrigger asChild><Button variant="ghost" size="icon" className="rounded-lg"><MoreHorizontal className="h-4 w-4" /><span className="sr-only">Actions</span></Button></DropdownMenuTrigger><DropdownMenuContent align="end" className="rounded-lg"><DropdownMenuItem asChild><Link to={`/invoices/${invoice.id}`}><Eye className="h-4 w-4" />View</Link></DropdownMenuItem><DropdownMenuItem asChild><Link to={`/invoices/${invoice.id}/edit`}><Pencil className="h-4 w-4" />Edit</Link></DropdownMenuItem>{invoice.status !== 'paid' && invoice.status !== 'draft' && <DropdownMenuItem onClick={() => markAsPaid(invoice.id)}><CheckCircle className="h-4 w-4" />Mark as paid</DropdownMenuItem>}</DropdownMenuContent></DropdownMenu></TableCell></TableRow>)}</TableBody></Table>
+            <Table><TableHeader><TableRow><TableHead>Invoice</TableHead><TableHead>Client</TableHead><TableHead>Date</TableHead><TableHead>Amount</TableHead><TableHead>Status</TableHead><TableHead className="text-right">Actions</TableHead></TableRow></TableHeader><TableBody>{recentInvoices.map((invoice) => <TableRow key={invoice.id}><TableCell className="font-medium">{invoice.invoiceNumber}</TableCell><TableCell>{invoice.client.name}</TableCell><TableCell>{formatDate(invoice.date)}</TableCell><TableCell>{formatCurrency(invoice.total)}</TableCell><TableCell><Badge variant={statusVariants[invoice.status]} className="rounded-md">{statusLabels[invoice.status]}</Badge></TableCell><TableCell className="text-right"><DropdownMenu><DropdownMenuTrigger asChild><Button variant="ghost" size="icon" className="rounded-lg"><MoreHorizontal className="h-4 w-4" /><span className="sr-only">Actions</span></Button></DropdownMenuTrigger><DropdownMenuContent align="end" className="rounded-lg"><DropdownMenuItem asChild><Link to={`/invoices/${invoice.id}`}><Eye className="h-4 w-4" />View</Link></DropdownMenuItem><DropdownMenuItem asChild><Link to={`/invoices/${invoice.id}/edit`}><Pencil className="h-4 w-4" />Edit</Link></DropdownMenuItem>{invoice.status !== 'paid' && invoice.status !== 'draft' && <DropdownMenuItem onClick={() => handleMarkAsPaid(invoice.id)}><CheckCircle className="h-4 w-4" />Mark as paid</DropdownMenuItem>}</DropdownMenuContent></DropdownMenu></TableCell></TableRow>)}</TableBody></Table>
           )}
         </CardContent>
         </Card>

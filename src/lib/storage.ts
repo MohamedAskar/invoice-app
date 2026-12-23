@@ -305,8 +305,7 @@ export async function getInvoiceById(id: string): Promise<Invoice | undefined> {
 }
 
 export async function saveInvoice(invoice: Invoice): Promise<void> {
-  const { error: invoiceError } = await supabase.from('invoices').upsert({
-    id: invoice.id,
+  const fields = {
     invoice_number: invoice.invoiceNumber,
     date: invoice.date,
     service_period_start: invoice.servicePeriodStart || null,
@@ -326,11 +325,36 @@ export async function saveInvoice(invoice: Invoice): Promise<void> {
     status: invoice.status,
     paid_date: invoice.paidDate || null,
     notes: invoice.notes || null,
-  });
+  };
 
-  if (invoiceError) {
-    console.error('Error saving invoice:', invoiceError);
-    throw invoiceError;
+  // PostgreSQL BEFORE INSERT triggers fire before ON CONFLICT, and new rows
+  // must start as drafts. Existing non-draft invoices must therefore use UPDATE
+  // rather than UPSERT.
+  if (invoice.status === 'draft') {
+    const { error: invoiceError } = await supabase
+      .from('invoices')
+      .upsert({ id: invoice.id, ...fields });
+
+    if (invoiceError) {
+      console.error('Error saving invoice:', invoiceError);
+      throw invoiceError;
+    }
+  } else {
+    const { data, error: invoiceError } = await supabase
+      .from('invoices')
+      .update(fields)
+      .eq('id', invoice.id)
+      .select('id')
+      .maybeSingle();
+
+    if (invoiceError) {
+      console.error('Error updating invoice:', invoiceError);
+      throw invoiceError;
+    }
+
+    if (!data) {
+      throw new Error(`Invoice ${invoice.id} was not found`);
+    }
   }
 
   // Line items have no stable identity across edits (rows get added, removed and
@@ -363,6 +387,26 @@ export async function saveInvoice(invoice: Invoice): Promise<void> {
   if (itemsError) {
     console.error('Error saving line items:', itemsError);
     throw itemsError;
+  }
+}
+
+export async function markInvoiceAsPaid(id: string, paidDate: string): Promise<void> {
+  // Only update payment state. Archived invoices have immutable content and
+  // line items, and non-draft rows cannot go through INSERT ... ON CONFLICT.
+  const { data, error } = await supabase
+    .from('invoices')
+    .update({ status: 'paid', paid_date: paidDate })
+    .eq('id', id)
+    .select('id')
+    .maybeSingle();
+
+  if (error) {
+    console.error('Error marking invoice as paid:', error);
+    throw error;
+  }
+
+  if (!data) {
+    throw new Error(`Invoice ${id} was not found`);
   }
 }
 

@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { Invoice, InvoiceStatus } from '@/types/invoice';
 import {
   getInvoices,
+  markInvoiceAsPaid,
   saveInvoice,
   deleteInvoice as deleteInvoiceFromStorage,
 } from '@/lib/storage';
@@ -64,13 +65,15 @@ export const useInvoices = create<InvoicesStore>((set, get) => ({
     const invoice = get().getInvoice(id);
     if (!invoice) return;
 
+    const paidDate = new Date().toISOString().split('T')[0];
     const updated: Invoice = {
       ...invoice,
       status: 'paid',
-      paidDate: new Date().toISOString().split('T')[0],
+      persistedStatus: 'paid',
+      paidDate,
       updatedAt: new Date().toISOString(),
     };
-    await saveInvoice(updated);
+    await markInvoiceAsPaid(id, paidDate);
     set((state) => ({
       invoices: state.invoices.map((inv) => (inv.id === id ? updated : inv)),
     }));

@@ -5,7 +5,7 @@ const supabaseMock = vi.hoisted(() => ({ from: vi.fn() }));
 
 vi.mock('./supabase', () => ({ supabase: supabaseMock }));
 
-import { saveInvoice } from './storage';
+import { markInvoiceAsPaid, saveInvoice } from './storage';
 
 const newDraftInvoice: Invoice = {
   id: '11111111-1111-1111-1111-111111111111',
@@ -42,16 +42,68 @@ describe('saveInvoice', () => {
     expect(upsert.mock.calls[0][0]).not.toHaveProperty('pdf_sha256');
   });
 
-  it('keeps a legacy pending status unchanged when saving its other fields', async () => {
-    const upsert = vi.fn().mockResolvedValue({ error: null });
+  it('updates a legacy pending invoice without invoking INSERT upsert triggers', async () => {
+    const maybeSingle = vi.fn().mockResolvedValue({ data: { id: newDraftInvoice.id }, error: null });
+    const select = vi.fn().mockReturnValue({ maybeSingle });
+    const eq = vi.fn().mockReturnValue({ select });
+    const update = vi.fn().mockReturnValue({ eq });
     supabaseMock.from.mockImplementation((table: string) => {
-      if (table === 'invoices') return { upsert };
+      if (table === 'invoices') return { update };
       if (table === 'invoice_line_items') return { delete: () => ({ eq: vi.fn().mockResolvedValue({ error: null }) }) };
       throw new Error(`Unexpected table ${table}`);
     });
 
     await saveInvoice({ ...newDraftInvoice, status: 'pending', notes: 'Corrected legacy note' });
 
-    expect(upsert).toHaveBeenCalledWith(expect.objectContaining({ status: 'pending', notes: 'Corrected legacy note' }));
+    expect(update).toHaveBeenCalledWith(expect.objectContaining({ status: 'pending', notes: 'Corrected legacy note' }));
+    expect(eq).toHaveBeenCalledWith('id', newDraftInvoice.id);
+    expect(update.mock.calls[0][0]).not.toHaveProperty('id');
+  });
+});
+
+describe('markInvoiceAsPaid', () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it('updates only status and paid_date on invoices without touching line items', async () => {
+    const maybeSingle = vi.fn().mockResolvedValue({ data: { id: newDraftInvoice.id }, error: null });
+    const select = vi.fn().mockReturnValue({ maybeSingle });
+    const eq = vi.fn().mockReturnValue({ select });
+    const update = vi.fn().mockReturnValue({ eq });
+    supabaseMock.from.mockImplementation((table: string) => {
+      if (table === 'invoices') return { update };
+      throw new Error(`Unexpected table ${table}`);
+    });
+
+    await markInvoiceAsPaid(newDraftInvoice.id, '2026-12-23');
+
+    expect(update).toHaveBeenCalledWith({ status: 'paid', paid_date: '2026-12-23' });
+    expect(eq).toHaveBeenCalledWith('id', newDraftInvoice.id);
+    expect(supabaseMock.from).toHaveBeenCalledTimes(1);
+    expect(supabaseMock.from).toHaveBeenCalledWith('invoices');
+  });
+
+  it('throws when the database rejects the payment status update', async () => {
+    const dbError = new Error('Legacy invoice status is immutable');
+    const maybeSingle = vi.fn().mockResolvedValue({ data: null, error: dbError });
+    const select = vi.fn().mockReturnValue({ maybeSingle });
+    const eq = vi.fn().mockReturnValue({ select });
+    const update = vi.fn().mockReturnValue({ eq });
+    supabaseMock.from.mockReturnValue({ update });
+
+    await expect(markInvoiceAsPaid(newDraftInvoice.id, '2026-12-23')).rejects.toThrow(
+      'Legacy invoice status is immutable'
+    );
+  });
+
+  it('throws when no matching invoice row was updated', async () => {
+    const maybeSingle = vi.fn().mockResolvedValue({ data: null, error: null });
+    const select = vi.fn().mockReturnValue({ maybeSingle });
+    const eq = vi.fn().mockReturnValue({ select });
+    const update = vi.fn().mockReturnValue({ eq });
+    supabaseMock.from.mockReturnValue({ update });
+
+    await expect(markInvoiceAsPaid(newDraftInvoice.id, '2026-12-23')).rejects.toThrow(
+      `Invoice ${newDraftInvoice.id} was not found`
+    );
   });
 });

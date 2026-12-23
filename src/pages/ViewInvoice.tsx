@@ -88,7 +88,12 @@ export function ViewInvoice() {
     if (!invoice) return;
     try {
       await markAsPaid(invoice.id);
-      setInvoice({ ...invoice, status: 'paid', paidDate: new Date().toISOString().split('T')[0] });
+      setInvoice({
+        ...invoice,
+        status: 'paid',
+        persistedStatus: 'paid',
+        paidDate: new Date().toISOString().split('T')[0],
+      });
       toast({ title: 'Success', description: 'Invoice marked as paid' });
     } catch (error) {
       console.error('Mark as paid error:', error);
