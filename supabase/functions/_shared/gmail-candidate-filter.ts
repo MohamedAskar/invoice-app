@@ -24,22 +24,29 @@ export function attachments(part?: MimePart): MimePart[] {
   if (!part) return [];
   return [...(part.filename ? [part] : []), ...(part.parts ?? []).flatMap(attachments)];
 }
-export const invoiceNamed = (filename: string) => /invoice|rechnung/i.test(filename);
-export const receiptNamed = (filename: string) => /receipt|beleg|quittung/i.test(filename);
+export const invoiceNamed = (filename: string) => /invoice|rechnung|abrechnung|gutschrift|billing|statement/i.test(filename) || /^(?:inv|rg|re)[-_]?\d/i.test(filename.trim());
+export const receiptNamed = (filename: string) => /receipt|beleg|quittung|zahlungsbeleg|payment|kassenbon/i.test(filename);
+const SUBJECT_SIGNAL = /invoice|rechnung|receipt|beleg|quittung|abrechnung|gutschrift|zahlungsbeleg|statement|billing|payment|kassenbon/i;
+const PDF_DECLARED_MIMES = new Set(['application/pdf', 'application/x-pdf', 'application/octet-stream', 'binary/octet-stream']);
+const IMAGE_DECLARED_MIMES = new Set(['image/jpeg', 'image/jpg', 'image/png']);
 export function filterAttachment(message: GmailMessage, part: MimePart, mailbox: string, rules: VendorRule[], issued: IssuedInvoice[]) {
-  const sender = senderOf(message), name = normalized(part.filename ?? '');
+  const sender = senderOf(message), name = normalized(part.filename ?? ''), mime = normalized(part.mimeType ?? '');
   const exclude = (reason: string) => ({ include: false, reason, ruleId: null as string | null });
   if (message.labelIds?.includes('SENT') || sender.email === normalized(mailbox)) return exclude('sent_or_self');
   if (!sender.email) return exclude('unknown_sender');
-  if (!part.body?.attachmentId || /inline/i.test(header(part, 'content-disposition')) || header(part, 'content-id')) return exclude('inline_asset');
+  const isPdfName = name.endsWith('.pdf');
+  const isInline = /inline/i.test(header(part, 'content-disposition'));
+  if (!part.body?.attachmentId || header(part, 'content-id') || (isInline && !isPdfName)) return exclude('inline_asset');
   if (!Number.isInteger(part.body.size) || part.body.size! <= 0 || part.body.size! > MAX_ATTACHMENT_BYTES) return exclude('invalid_size');
-  if (!/\.(pdf|jpe?g|png)$/.test(name) || !['application/pdf', 'image/jpeg', 'image/png', 'application/octet-stream'].includes(part.mimeType ?? '') || (part.mimeType === 'application/octet-stream' && !name.endsWith('.pdf'))) return exclude('unsupported_document');
+  const supportedPdf = isPdfName && PDF_DECLARED_MIMES.has(mime);
+  const supportedImage = /\.(jpe?g|png)$/.test(name) && IMAGE_DECLARED_MIMES.has(mime);
+  if (!supportedPdf && !supportedImage) return exclude('unsupported_document');
   const compact = (s: string) => normalized(s).replace(/[^a-z0-9]/g, '');
   if (issued.some(i => (i.invoice_number && compact(name).includes(compact(i.invoice_number))) || (i.pdf_storage_path && name === normalized(i.pdf_storage_path.split('/').pop() ?? '')))) return exclude('issued_invoice');
   const rule = rules.find(r => r.sender_domain === sender.domain) ?? rules.find(r => r.vendor === normalized(sender.vendor));
   if (rule?.action === 'ignore') return { ...exclude('vendor_ignored'), ruleId: rule.id };
   if (/terms|agb|privacy|datenschutz|returns|retoure|widerruf/i.test(name)) return exclude('unrelated_document');
-  const reason = rule?.action === 'always_include' ? 'vendor_always_include' : invoiceNamed(name) ? 'invoice_filename' : receiptNamed(name) ? 'receipt_filename' : /invoice|rechnung|receipt|beleg|quittung/i.test(header(message.payload, 'subject')) ? 'invoice_subject' : rule?.action === 'review' ? 'vendor_review' : null;
+  const reason = rule?.action === 'always_include' ? 'vendor_always_include' : invoiceNamed(name) ? 'invoice_filename' : receiptNamed(name) ? 'receipt_filename' : SUBJECT_SIGNAL.test(header(message.payload, 'subject')) ? 'invoice_subject' : rule?.action === 'review' ? 'vendor_review' : null;
   return { include: reason !== null, reason: reason ?? 'no_invoice_signal', ruleId: rule?.id ?? null };
 }
 export async function detectDocument(bytes: Uint8Array, part: MimePart): Promise<DetectedMime | null> {
@@ -50,7 +57,8 @@ export async function detectDocument(bytes: Uint8Array, part: MimePart): Promise
   else if (bytes.length > 24 && [137,80,78,71,13,10,26,10].every((v,i) => bytes[i] === v) && new TextDecoder().decode(bytes.subarray(12,16)) === 'IHDR' && new TextDecoder().decode(bytes.subarray(bytes.length - 8, bytes.length - 4)) === 'IEND') mime = 'image/png';
   else if (bytes.length > 4 && bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255 && bytes[bytes.length - 2] === 255 && bytes[bytes.length - 1] === 217) mime = 'image/jpeg';
   const extension = part.filename?.toLowerCase().split('.').pop();
-  const declared = part.mimeType === 'application/octet-stream' && extension === 'pdf' ? 'application/pdf' : part.mimeType;
+  const rawDeclared = normalized(part.mimeType ?? '');
+  const declared = (PDF_DECLARED_MIMES.has(rawDeclared) && extension === 'pdf') ? 'application/pdf' : rawDeclared === 'image/jpg' ? 'image/jpeg' : rawDeclared;
   if (!mime || mime !== declared || !((mime === 'application/pdf' && extension === 'pdf') || (mime === 'image/png' && extension === 'png') || (mime === 'image/jpeg' && ['jpg','jpeg'].includes(extension ?? '')))) return null;
   try {
     const valid = mime === 'application/pdf' ? validPdfStructure(bytes) : mime === 'image/jpeg' ? validJpeg(bytes) : validPng(bytes);

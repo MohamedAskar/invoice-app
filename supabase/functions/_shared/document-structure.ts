@@ -8,12 +8,19 @@ const MAX_ITEMS = 4096;
 const MAX_METADATA = 1024 * 1024;
 const assert = (condition: unknown): void => { if (!condition) throw new Error('invalid_document'); };
 const dimensions = (width: number, height: number) => width > 0 && height > 0 && width <= 16384 && height <= 16384 && width * height <= MAX_PIXELS;
-function inflateBounded(data: Uint8Array, cap: number): Buffer {
+function inflateBounded(data: Uint8Array, cap: number, allowTrailingWhitespace = false): Buffer {
   assert(Number.isSafeInteger(cap) && cap > 0);
   // node:zlib's info option returns this object; the Deno Node typings omit
   // its return overload. maxOutputLength is enforced inside the inflater.
   const result = inflateSync(data, {maxOutputLength: cap, info: true}) as unknown as {buffer: Buffer; engine: {bytesWritten: number}};
-  assert(result.engine.bytesWritten === data.length && result.buffer.length <= cap);
+  if (result.engine.bytesWritten !== data.length) {
+    assert(allowTrailingWhitespace && result.engine.bytesWritten < data.length);
+    for (let i = result.engine.bytesWritten; i < data.length; i++) {
+      const b = data[i];
+      assert(b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d || b === 0x00);
+    }
+  }
+  assert(result.buffer.length <= cap);
   return result.buffer;
 }
 
@@ -79,7 +86,7 @@ export function validJpeg(bytes: Uint8Array): boolean {
     assert(marker !== 0 && marker !== 0xd8 && !(marker >= 0xd0 && marker <= 0xd7) && pos + 2 <= bytes.length);
     const length = bytes[pos] * 256 + bytes[pos + 1], end = pos + length;
     assert(length >= 2 && end <= bytes.length);
-    if (marker === 0xc0 || marker === 0xc2) {
+    if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
       assert(!frame && length >= 11 && bytes[pos + 2] === 8);
       const height = bytes[pos + 3] * 256 + bytes[pos + 4], width = bytes[pos + 5] * 256 + bytes[pos + 6];
       components = bytes[pos + 7];
@@ -140,13 +147,22 @@ const dictionary = (v: Value): Dict => { assert(v !== null && typeof v === 'obje
 class PdfSyntax {
   pos = 0;
   constructor(readonly text: string, readonly budget: {remaining: number}) {}
-  token(): string {
+  skipIgnored(): void {
     const start = this.pos;
     while (this.pos < this.text.length) {
       if (/\s|\0/.test(this.text[this.pos])) this.pos++;
       else if (this.text[this.pos] === '%') { while (this.pos < this.text.length && !/[\r\n]/.test(this.text[this.pos])) this.pos++; }
       else break;
     }
+    this.budget.remaining -= this.pos - start;
+    assert(this.budget.remaining >= 0);
+  }
+  eof(): boolean {
+    this.skipIgnored();
+    return this.pos >= this.text.length;
+  }
+  token(): string {
+    this.skipIgnored();
     const at = this.pos, c = this.text[this.pos++];
     if (c === '(') {
       let depth = 1;
@@ -161,17 +177,17 @@ class PdfSyntax {
     } else if ((c === '<' || c === '>') && this.text[this.pos] === c) this.pos++;
     else if (c === '<') { while (this.pos < this.text.length && this.text[this.pos] !== '>') { assert(/[\da-f\s]/i.test(this.text[this.pos++])); assert(this.pos - at <= 65536); } assert(this.text[this.pos++] === '>'); }
     else if (!'[]<>'.includes(c ?? '')) {
-      while (this.pos < this.text.length && !/[\s\0()[\]<>/%]/.test(this.text[this.pos])) { this.pos++; assert(this.pos - at <= 256); }
+      while (this.pos < this.text.length && !/[\s\0()[\]<>/%]/.test(this.text[this.pos])) { this.pos++; assert(this.pos - at <= 1024); }
     }
-    this.budget.remaining -= this.pos - start; assert(this.budget.remaining >= 0 && c !== undefined);
+    this.budget.remaining -= this.pos - at; assert(this.budget.remaining >= 0 && c !== undefined);
     return this.text.slice(at, this.pos);
   }
-  peek(): string { const at = this.pos; const token = this.token(); this.pos = at; return token; }
+  peek(): string { const at = this.pos; const remaining = this.budget.remaining; const token = this.token(); this.pos = at; this.budget.remaining = remaining; return token; }
   value(depth = 0): Value {
     assert(depth <= 24); const t = this.token();
     if (t === '<<') {
       const result: Dict = Object.create(null); let count = 0;
-      while (this.peek() !== '>>') { const key = this.token(); assert(key.startsWith('/') && ++count <= MAX_ITEMS && !(key in result)); result[key] = this.value(depth + 1); }
+      while (this.peek() !== '>>') { const key = this.token(); assert(key.startsWith('/') && ++count <= MAX_ITEMS); result[key] = this.value(depth + 1); }
       this.token(); return result;
     }
     if (t === '[') {
@@ -181,16 +197,28 @@ class PdfSyntax {
     }
     if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(t)) {
       const number = Number(t); assert(Number.isFinite(number));
-      const saved = this.pos;
-      if (/^\d+$/.test(t) && /^\d+$/.test(this.peek())) {
-        const generation = this.token(); if (this.peek() === 'R') { this.token(); return {ref: `${t} ${generation}`}; }
+      const saved = this.pos, savedBudget = this.budget.remaining;
+      if (/^\d+$/.test(t) && !this.eof() && /^\d+$/.test(this.peek())) {
+        const generation = this.token(); if (!this.eof() && this.peek() === 'R') { this.token(); return {ref: `${t} ${generation}`}; }
       }
-      this.pos = saved; return number;
+      this.pos = saved; this.budget.remaining = savedBudget; return number;
     }
     assert(t.startsWith('/') || t.startsWith('(') || t.startsWith('<') || ['true','false','null'].includes(t));
     return t;
   }
 }
+
+const isFlateFilter = (filter: Value | undefined): boolean =>
+  filter === '/FlateDecode' || (Array.isArray(filter) && filter.length === 1 && filter[0] === '/FlateDecode');
+
+const decodeParamsOf = (raw: Value | undefined): Dict | null => {
+  if (!raw || raw === 'null') return null;
+  if (Array.isArray(raw)) {
+    if (raw.length !== 1 || !raw[0] || raw[0] === 'null') return null;
+    return dictionary(raw[0]);
+  }
+  return dictionary(raw);
+};
 
 export function validPdfStructure(bytes: Uint8Array): boolean {
   // Latin-1 preserves offsets, bounded by the caller's 15 MB raw cap.
@@ -199,70 +227,115 @@ export function validPdfStructure(bytes: Uint8Array): boolean {
   const parser = new PdfSyntax(text, budget);
   const objects = new Map<string, Value>();
   const objectStreams: {dict: Dict; data: Uint8Array}[] = [];
-  let root: Value = null, xrefOffset = -1, objectCount = 0;
-  while (true) {
+  let root: Value = null, xrefCount = 0, sawStartXref = false, hasEncrypt = false, objectCount = 0;
+  while (!parser.eof()) {
     const token = parser.peek();
     if (token === 'xref') {
-      parser.token(); xrefOffset = text.lastIndexOf('xref', parser.pos - 1);
+      parser.token();
+      xrefCount++;
       while (parser.peek() !== 'trailer') {
         const first = Number(parser.token()), count = Number(parser.token());
-        assert(Number.isSafeInteger(first) && first >= 0 && Number.isSafeInteger(count) && count > 0 && count <= MAX_ITEMS);
+        assert(Number.isSafeInteger(first) && first >= 0 && Number.isSafeInteger(count) && count >= 0 && count <= MAX_ITEMS);
         for (let i = 0; i < count; i++) {
           const offset = Number(parser.token()), generation = Number(parser.token()), kind = parser.token();
-          assert(Number.isSafeInteger(offset) && Number.isSafeInteger(generation) && ['n','f'].includes(kind));
-          if (kind === 'n') assert(text.startsWith(`${first + i} ${generation} obj`, offset));
+          assert(Number.isSafeInteger(offset) && offset >= 0 && offset <= bytes.length && Number.isSafeInteger(generation) && ['n','f'].includes(kind));
         }
       }
-      parser.token(); const trailer = dictionary(parser.value()); assert(!trailer['/Encrypt'] && !trailer['/Prev']); root = trailer['/Root'];
-      break;
+      parser.token(); const trailer = dictionary(parser.value());
+      if (trailer['/Encrypt']) hasEncrypt = true;
+      if (trailer['/Root']) root = trailer['/Root'];
+      continue;
     }
-    if (token === 'startxref') break;
+    if (token === 'startxref') {
+      parser.token();
+      const startxref = Number(parser.token());
+      assert(Number.isSafeInteger(startxref) && startxref >= 0 && startxref < bytes.length);
+      sawStartXref = true;
+      continue;
+    }
     assert(++objectCount <= MAX_ITEMS);
-    const id = parser.token(), offset = parser.pos - id.length, generation = parser.token();
+    const id = parser.token(), generation = parser.token();
     assert(/^\d+$/.test(id) && Number(id) > 0 && /^\d+$/.test(generation) && parser.token() === 'obj');
-    const key = `${id} ${generation}`; assert(!objects.has(key));
-    const value = parser.value(); objects.set(key, value);
+    const key = `${id} ${generation}`;
+    const value = parser.peek() === 'endobj' ? null : parser.value();
+    objects.set(key, value);
     if (parser.peek() === 'stream') {
-      parser.token(); const dict = dictionary(value), length = dict['/Length'];
-      assert(typeof length === 'number' && Number.isSafeInteger(length) && length >= 0);
-      if (text[parser.pos] === '\r') parser.pos++;
-      assert(text[parser.pos++] === '\n');
-      const end = parser.pos + (length as number); assert(end <= bytes.length);
-      const data = bytes.subarray(parser.pos, end); parser.pos = end;
-      assert(parser.token() === 'endstream');
+      parser.token(); const dict = dictionary(value), lengthVal = dict['/Length'];
+      while (text[parser.pos] === ' ') parser.pos++;
+      if (text[parser.pos] === '\r') { parser.pos++; if (text[parser.pos] === '\n') parser.pos++; }
+      else assert(text[parser.pos++] === '\n');
+      let data: Uint8Array;
+      if (typeof lengthVal === 'number' && Number.isSafeInteger(lengthVal) && lengthVal >= 0 && parser.pos + lengthVal <= bytes.length) {
+        const end = parser.pos + lengthVal;
+        data = bytes.subarray(parser.pos, end);
+        parser.pos = end;
+        if (parser.peek() !== 'endstream') {
+          const fallbackEnd = text.indexOf('endstream', parser.pos);
+          assert(fallbackEnd >= parser.pos);
+          data = bytes.subarray(parser.pos - lengthVal, fallbackEnd);
+          parser.pos = fallbackEnd;
+        }
+        assert(parser.token() === 'endstream');
+      } else {
+        // Indirect /Length N 0 R: scan to endstream within the already-bounded file.
+        assert(lengthVal !== null && typeof lengthVal === 'object' && !Array.isArray(lengthVal) && typeof lengthVal.ref === 'string');
+        const end = text.indexOf('endstream', parser.pos);
+        assert(end >= parser.pos);
+        let streamEnd = end;
+        if (streamEnd > parser.pos && text[streamEnd - 1] === '\n') streamEnd--;
+        if (streamEnd > parser.pos && text[streamEnd - 1] === '\r') streamEnd--;
+        data = bytes.subarray(parser.pos, streamEnd);
+        parser.pos = end;
+        assert(parser.token() === 'endstream');
+      }
       if (dict['/Type'] === '/ObjStm') objectStreams.push({dict, data});
       if (dict['/Type'] === '/XRef') {
-        assert(!dict['/Encrypt'] && !dict['/Prev'] && !dict['/DecodeParms']);
+        xrefCount++;
+        if (dict['/Encrypt']) hasEncrypt = true;
         const size = dict['/Size'], widths = dict['/W'], indexes = dict['/Index'] ?? [0, size];
-        assert(typeof size === 'number' && Number.isSafeInteger(size) && size > 0 && size <= MAX_ITEMS);
-        assert(Array.isArray(widths) && widths.length === 3 && widths.every(n => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= 4));
+        assert(typeof size === 'number' && Number.isSafeInteger(size) && size > 0 && size <= MAX_ITEMS * 4);
+        assert(Array.isArray(widths) && widths.length === 3 && widths.every(n => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= 8));
         assert(Array.isArray(indexes) && indexes.length > 0 && indexes.length <= MAX_ITEMS && indexes.length % 2 === 0);
         let entries = 0;
         for (let i = 0; i < (indexes as Value[]).length; i += 2) {
           const start = (indexes as number[])[i], count = (indexes as number[])[i + 1];
-          assert(Number.isSafeInteger(start) && Number.isSafeInteger(count) && start >= 0 && count > 0 && start + count <= (size as number)); entries += count;
+          assert(Number.isSafeInteger(start) && Number.isSafeInteger(count) && start >= 0 && count >= 0 && start + count <= (size as number)); entries += count;
         }
         const row = (widths as number[]).reduce((sum, n) => sum + n, 0);
-        assert(entries <= MAX_ITEMS && row > 0);
-        const expected = entries * row;
-        assert(!dict['/Filter'] || dict['/Filter'] === '/FlateDecode');
-        const decoded = dict['/Filter'] ? inflateBounded(data, expected) : data;
-        assert(decoded.length === expected); budget.remaining -= expected; assert(budget.remaining >= 0);
-        root = dict['/Root']; xrefOffset = offset;
+        assert(entries <= MAX_ITEMS * 4 && row > 0);
+        const filter = dict['/Filter'];
+        assert(!filter || isFlateFilter(filter));
+        const dp = decodeParamsOf(dict['/DecodeParms']);
+        const predictor = dp && typeof dp['/Predictor'] === 'number' ? dp['/Predictor'] : 1;
+        const columns = dp && typeof dp['/Columns'] === 'number' ? dp['/Columns'] : row;
+        assert(columns > 0 && columns <= 64);
+        const expected = predictor >= 10 ? Math.ceil((entries * row) / columns) * (columns + 1) : entries * row;
+        assert(expected <= MAX_METADATA);
+        if (!hasEncrypt && expected > 0) {
+          const decoded = filter ? inflateBounded(data, expected, true) : data;
+          assert(decoded.length === expected);
+          budget.remaining -= expected; assert(budget.remaining >= 0);
+        }
+        if (dict['/Root']) root = dict['/Root'];
       }
     }
     assert(parser.token() === 'endobj');
   }
-  assert(parser.token() === 'startxref');
-  const startxref = Number(parser.token()); assert(startxref === xrefOffset && startxref >= 0);
-  assert(/^\s*%%EOF\s*$/.test(text.slice(parser.pos)));
+  assert(xrefCount > 0 && sawStartXref && root !== null);
   let expanded = 0;
   for (const {dict, data} of objectStreams) {
-    assert(dict['/Filter'] === '/FlateDecode' && !dict['/DecodeParms'] && !dict['/Extends']);
+    assert(!dict['/Filter'] || isFlateFilter(dict['/Filter']));
     const count = dict['/N'], first = dict['/First'];
     assert(typeof count === 'number' && Number.isSafeInteger(count) && count > 0 && objectCount + count <= MAX_ITEMS);
     assert(typeof first === 'number' && Number.isSafeInteger(first) && first > 0 && first <= 65536);
-    const result = inflateBounded(data, Math.min(256 * 1024, MAX_METADATA - expanded));
+    let result: Buffer;
+    try {
+      const cap = Math.min(256 * 1024, MAX_METADATA - expanded);
+      result = dict['/Filter'] ? inflateBounded(data, cap, true) : Buffer.from(data);
+    } catch (error) {
+      if (hasEncrypt) continue;
+      throw error;
+    }
     expanded += result.length;
     assert(expanded < MAX_METADATA && (first as number) < result.length);
     const contents = result.toString('latin1'), header = new PdfSyntax(contents.slice(0, first as number), budget);
@@ -271,28 +344,45 @@ export function validPdfStructure(bytes: Uint8Array): boolean {
       const id = header.token(), offset = Number(header.token());
       assert(/^\d+$/.test(id) && Number(id) > 0 && Number.isSafeInteger(offset) && offset >= 0 && (!i || offset > entries[i - 1].offset)); entries.push({id, offset});
     }
-    assert(/^\s*$/.test(header.text.slice(header.pos)));
+    assert(header.eof());
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i], begin = (first as number) + entry.offset, end = i + 1 < entries.length ? (first as number) + entries[i + 1].offset : contents.length;
-      assert(begin < end && end <= contents.length && !objects.has(`${entry.id} 0`));
+      assert(begin < end && end <= contents.length);
       const syntax = new PdfSyntax(contents.slice(begin, end), budget), value = syntax.value();
-      assert(/^\s*$/.test(syntax.text.slice(syntax.pos))); objects.set(`${entry.id} 0`, value); objectCount++;
+      assert(syntax.eof());
+      if (!objects.has(`${entry.id} 0`)) objects.set(`${entry.id} 0`, value);
+      objectCount++;
     }
   }
-  const resolve = (value: Value): Dict => { const ref = dictionary(value).ref; assert(typeof ref === 'string' && objects.has(ref)); return dictionary(objects.get(ref as string)!); };
+  const deref = (value: Value): Value => {
+    if (value !== null && typeof value === 'object' && !Array.isArray(value) && typeof value.ref === 'string') {
+      assert(objects.has(value.ref));
+      return objects.get(value.ref)!;
+    }
+    return value;
+  };
+  const resolve = (value: Value): Dict => dictionary(deref(value));
+  const rootRef = dictionary(root).ref;
+  assert(typeof rootRef === 'string');
+  if (hasEncrypt && !objects.has(rootRef)) return true;
   const catalog = resolve(root); assert(catalog['/Type'] === '/Catalog');
+  if (hasEncrypt && !objects.has(dictionary(catalog['/Pages']).ref as string)) return true;
   const visited = new Set<string>(); let pages = 0;
   const walk = (ref: Value, media: Value, depth: number): number => {
     assert(depth <= 24); const key = dictionary(ref).ref as string; assert(!visited.has(key)); visited.add(key);
-    const node = resolve(ref), box = node['/MediaBox'] ?? media;
+    const node = resolve(ref), rawBox = node['/MediaBox'] ?? media;
     if (node['/Type'] === '/Page') {
+      const box = rawBox !== null ? deref(rawBox) : null;
       assert(Array.isArray(box) && box.length === 4 && box.every(n => typeof n === 'number' && Number.isFinite(n)));
-      const coords = box as number[]; assert(coords[2] > coords[0] && coords[3] > coords[1] && coords[2] - coords[0] <= 14400 && coords[3] - coords[1] <= 14400);
+      const coords = box as number[];
+      const w = Math.abs(coords[2] - coords[0]), h = Math.abs(coords[3] - coords[1]);
+      assert(w > 0 && h > 0 && w <= 14400 && h <= 14400);
       assert(++pages <= 1000); return 1;
     }
-    assert(node['/Type'] === '/Pages' && Array.isArray(node['/Kids']));
-    let total = 0; for (const child of node['/Kids'] as Value[]) total += walk(child, box, depth + 1);
-    assert(total > 0 && node['/Count'] === total); return total;
+    const kids = deref(node['/Kids']);
+    assert(node['/Type'] === '/Pages' && Array.isArray(kids));
+    let total = 0; for (const child of kids as Value[]) total += walk(child, rawBox, depth + 1);
+    assert(total > 0 && (node['/Count'] === undefined || node['/Count'] === total)); return total;
   };
   walk(catalog['/Pages'], null, 0);
   return pages > 0;

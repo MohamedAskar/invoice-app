@@ -19,8 +19,12 @@ Deno.test('SENT, own sender and issued app invoices are excluded before download
   equal(filterAttachment(message,part,'billing@supplier.test',[],[]).reason,'sent_or_self');
   equal(filterAttachment(message,part,'me@example.test',[],[{invoice_number:'123'}]).reason,'issued_invoice');
 });
-Deno.test('unsafe, inline, and oversized attachments fail closed',()=>{
-  for(const p of [{...part,filename:'Invoice.exe'}, {...part,filename:'Invoice.zip'}, {...part,mimeType:'text/html'}, {...part,body:{attachmentId:'x',size:16*1024*1024}}, {...part,headers:[{name:'Content-Disposition',value:'inline'}]}, {...part,headers:[{name:'Content-ID',value:'logo'}]}]) equal(filter(p).include,false);
+Deno.test('unsafe, inline image, and oversized attachments fail closed while inline PDFs are accepted',()=>{
+  for(const p of [{...part,filename:'Invoice.exe'}, {...part,filename:'Invoice.zip'}, {...part,mimeType:'text/html'}, {...part,body:{attachmentId:'x',size:16*1024*1024}}, {...part,filename:'logo.png',mimeType:'image/png',headers:[{name:'Content-Disposition',value:'inline'}]}, {...part,headers:[{name:'Content-ID',value:'logo'}]}]) equal(filter(p).include,false);
+  equal(filter({...part,headers:[{name:'Content-Disposition',value:'inline; filename="Invoice-123.pdf"'}]}).include,true);
+  equal(filter({...part,mimeType:'application/x-pdf'}).include,true);
+  equal(filter({...part,filename:'Abrechnung_2026.pdf'},{...message,payload:{headers:[{name:'From',value:'Vendor <billing@supplier.test>'},{name:'Subject',value:'Monatsübersicht'}]}}).reason,'invoice_filename');
+  equal(filter({...part,filename:'2026-10-01.pdf'},{...message,payload:{headers:[{name:'From',value:'Vendor <billing@supplier.test>'},{name:'Subject',value:'Your monthly billing statement'}]}}).reason,'invoice_subject');
 });
 Deno.test('vendor include and ignore rules remain deterministic with unrelated files excluded',()=>{
   const include:VendorRule={id:'rule',sender_domain:'supplier.test',vendor:null,action:'always_include'};

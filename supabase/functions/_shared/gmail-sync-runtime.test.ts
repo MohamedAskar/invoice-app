@@ -36,7 +36,7 @@ async function runtimeFixture(ambiguous = false, retryMessageId?: string) {
       return Response.json(null);
     }
     if(url.pathname === '/rest/v1/gmail_imports' && (!options?.method || options.method === 'GET')) {
-      if (!retryMessageId) return Response.json([]);
+      if (!retryMessageId || url.searchParams.has('sha256')) return Response.json([]);
       return Response.json(url.searchParams.get('select') === 'import_state'
         ? [{import_state:'failed'}] : [{gmail_message_id:retryMessageId}]);
     }
@@ -63,22 +63,22 @@ async function runtimeFixture(ambiguous = false, retryMessageId?: string) {
   return {sync:runtime.syncRuntime(name=>env[name],provider,persistence).sync,rpcCalls,removed,referenced};
 }
 
-Deno.test('runtime records generic metadata/attachment errors and finishes later messages without exposing provider bodies', async () => {
+Deno.test('runtime records transient errors, drops 404 messages, and finishes later messages without exposing provider bodies', async () => {
   const f=await runtimeFixture();
-  equal(await f.sync('user'),{candidates:1,documents:1,ignored:0,skipped:3,needsReview:1});
-  equal(f.rpcCalls.filter(c=>c.name==='record_gmail_item_error').map(c=>c.body.p_message_id),['missing','metadata-error','attachment-error']);
+  equal(await f.sync('user'),{candidates:1,documents:1,ignored:0,skipped:2,needsReview:1});
+  equal(f.rpcCalls.filter(c=>c.name==='record_gmail_item_error').map(c=>c.body.p_message_id),['metadata-error','attachment-error']);
   const finish=f.rpcCalls.find(c=>c.name==='finish_gmail_sync')!;
   equal(finish.body.p_cursor,null); equal(finish.body.p_history_id,'100');
   ok(!JSON.stringify(f.rpcCalls).includes('private provider')); equal(f.removed,[]);
 });
 
-Deno.test('a persisted transient failure is retried before normal discovery and can import once', async () => {
+Deno.test('a persisted transient failure is retried alongside normal discovery without starving new mail', async () => {
   const f=await runtimeFixture(false,'retry-message');
-  equal(await f.sync('user'),{candidates:1,documents:1,ignored:0,skipped:0,needsReview:1});
-  const imported=f.rpcCalls.find(call=>call.name==='import_gmail_candidate');
-  equal((imported?.body.p_candidate as {messageId?:string} | undefined)?.messageId,'retry-message');
+  equal(await f.sync('user'),{candidates:2,documents:2,ignored:0,skipped:2,needsReview:2});
+  const importedIds=f.rpcCalls.filter(call=>call.name==='import_gmail_candidate').map(call=>(call.body.p_candidate as {messageId?:string}).messageId);
+  equal(importedIds,['retry-message','good']);
   const finish=f.rpcCalls.find(call=>call.name==='finish_gmail_sync')!;
-  equal(finish.body.p_cursor,null);
+  equal(finish.body.p_cursor,null); equal(finish.body.p_history_id,'100');
 });
 
 Deno.test('ambiguous import RPC response retains referenced storage and preserves the unfinished cursor', async () => {

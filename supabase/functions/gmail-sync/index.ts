@@ -16,6 +16,7 @@ export interface SyncDependencies {
   insertExpense(c: SyncConnection, candidate: Candidate): Promise<{ candidates: number; documents: number; skipped: number }>;
   completeCandidate?(c: SyncConnection, messageId: string): Promise<void>;
   recordItemError?(c: SyncConnection, messageId: string, attachmentId: string): Promise<void>;
+  clearItemError?(c: SyncConnection, messageId: string, attachmentId: string): Promise<void>;
   finish(c: SyncConnection, cursor: Cursor | null, summary: SyncSummary, historyId?: string): Promise<void>;
   fail(c: SyncConnection, revoked: boolean): Promise<void>;
 }
@@ -56,13 +57,17 @@ export async function syncForUser(userId: string, deps: SyncDependencies): Promi
         try { bytes = await deps.attachment(c, m, part); }
         catch (error) {
           if (error instanceof GmailSyncError && error.code === 'reauthorization_required') throw error;
-          await deps.recordItemError?.(c,m.id,attachmentId);
+          if (error instanceof Error && error.message === 'history_or_message_missing') {
+            await deps.clearItemError?.(c,m.id,attachmentId);
+          } else {
+            await deps.recordItemError?.(c,m.id,attachmentId);
+          }
           summary.skipped++; candidate.skipped++; continue;
         }
         const mime = await detectDocument(bytes, part);
-        if (!mime) { summary.ignored++; candidate.ignored++; continue; }
+        if (!mime) { await deps.clearItemError?.(c,m.id,attachmentId); summary.ignored++; candidate.ignored++; continue; }
         const sha = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes as Uint8Array<ArrayBuffer>))].map(b => b.toString(16).padStart(2,'0')).join('');
-        if (candidate.documents.some(d => d.sha256 === sha) || await deps.hasChecksum(c, sha)) { summary.skipped++; candidate.skipped++; continue; }
+        if (candidate.documents.some(d => d.sha256 === sha) || await deps.hasChecksum(c, sha)) { await deps.clearItemError?.(c,m.id,attachmentId); summary.skipped++; candidate.skipped++; continue; }
         candidate.documents.push({ attachmentId, filename: [...part.filename!].filter(ch => ch.charCodeAt(0) >= 32).join('').slice(0,255), declaredMime: part.mimeType!, detectedMime: mime, bytes, sha256: sha,
           role: invoiceNamed(part.filename!) ? 'invoice' : receiptNamed(part.filename!) ? 'receipt' : 'supporting', primary: false, reason: filtered.reason, ruleId: filtered.ruleId });
       }

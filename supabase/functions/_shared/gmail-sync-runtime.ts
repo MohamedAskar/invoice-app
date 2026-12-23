@@ -28,7 +28,9 @@ interface GmailPageData {
   emailAddress?: string; historyId?: string; nextPageToken?: string;
   history?: { messagesAdded?: { message: { id:string } }[] }[]; messages?: {id:string}[];
 }
-export const DISCOVERY_QUERY = '-in:sent has:attachment {subject:invoice subject:rechnung subject:receipt subject:beleg subject:quittung filename:invoice filename:rechnung filename:receipt filename:beleg filename:quittung}';
+export const DISCOVERY_QUERY = '-in:sent has:attachment {subject:invoice subject:rechnung subject:receipt subject:beleg subject:quittung subject:abrechnung subject:gutschrift subject:zahlungsbeleg subject:statement subject:billing subject:payment subject:kassenbon filename:invoice filename:rechnung filename:receipt filename:beleg filename:quittung filename:abrechnung filename:gutschrift filename:zahlungsbeleg filename:statement filename:billing filename:payment filename:kassenbon}';
+const RETRY_WINDOW_MS = 7 * 86400000;
+const HISTORY_FALLBACK_LOOKBACK_DAYS = 180;
 export function syncRuntime(env: (name: string) => string | undefined, transport: typeof fetch = fetch, persistenceTransport: typeof fetch = fetch) {
   const required = (name: string) => { const value = env(name); if (!value) throw new GmailSyncError(); return value; };
   const lifecycle = gmailDependencies(env);
@@ -87,6 +89,13 @@ export function syncRuntime(env: (name: string) => string | undefined, transport
           result.push(message);
         } catch (error) {
           if (error instanceof GmailSyncError && error.code === 'reauthorization_required') throw error;
+          if (error instanceof Error && error.message === 'history_or_message_missing') {
+            // Permanently deleted/missing message: clear any prior retry marker
+            // and do not re-queue it as a transient failure.
+            await admin.from('gmail_imports').delete().eq('connection_id', c.id)
+              .eq('gmail_message_id', id).eq('import_state', 'failed');
+            continue;
+          }
           failedMessageIds.push(id);
         }
       }
@@ -104,14 +113,22 @@ export function syncRuntime(env: (name: string) => string | undefined, transport
         const all = []; for(let offset = 0; ; offset += 500) { const r = await admin.from('invoices').select('invoice_number,pdf_storage_path').neq('status','draft').order('id').range(offset,offset+499); if(r.error) throw new GmailSyncError(); all.push(...r.data); if(r.data.length < 500) return all; }
       },
       async page(c) {
-        // Retry at most one small, persisted failure page before inspecting new
-        // mail. Failed rows are not terminal deduplication records.
-        const retries = await admin.from('gmail_imports').select('gmail_message_id').eq('connection_id', c.id)
-          .eq('import_state', 'failed').order('created_at').limit(25);
-        if (retries.error) throw new GmailSyncError();
-        const retryIds = [...new Set((retries.data ?? []).map(row => row.gmail_message_id).filter((id): id is string => typeof id === 'string' && id.length > 0))];
-        if (retryIds.length) return { ...await messages(c, retryIds), next: c.cursor,
-          ...(c.cursor ? { resume: c.cursor } : {}), historyId: grant?.history_id ?? undefined };
+        // Expire old transient failures so a permanently broken item can never
+        // loop forever, and fold at most 10 active retries into the normal
+        // discovery page so failed items never starve new mail.
+        const retryCutoff = new Date(Date.now() - RETRY_WINDOW_MS).toISOString();
+        await admin.from('gmail_imports')
+          .update({ import_state: 'excluded', filter_reason: 'retry_expired' })
+          .eq('connection_id', c.id)
+          .eq('import_state', 'failed')
+          .lt('created_at', retryCutoff);
+        let retryIds: string[] = [];
+        if (!c.cursor) {
+          const retries = await admin.from('gmail_imports').select('gmail_message_id').eq('connection_id', c.id)
+            .eq('import_state', 'failed').order('created_at').limit(10);
+          if (retries.error) throw new GmailSyncError();
+          retryIds = [...new Set((retries.data ?? []).map(row => row.gmail_message_id).filter((id): id is string => typeof id === 'string' && id.length > 0))];
+        }
         let cursor = c.cursor;
         if (!cursor) {
           const profile = await get(c,'profile?fields=emailAddress,historyId');
@@ -135,7 +152,7 @@ export function syncRuntime(env: (name: string) => string | undefined, transport
             if (!(error instanceof Error) || error.message !== 'history_or_message_missing') throw error;
             const profile = await get(c,'profile?fields=historyId');
             if (typeof profile.historyId !== 'string') throw new GmailSyncError();
-            cursor = { mode: 'search', targetHistory: profile.historyId, after: new Date(Date.now() - 90 * 86400000).toISOString().slice(0,10).replaceAll('-','/') };
+            cursor = { mode: 'search', targetHistory: profile.historyId, after: new Date(Date.now() - HISTORY_FALLBACK_LOOKBACK_DAYS * 86400000).toISOString().slice(0,10).replaceAll('-','/') };
           }
         }
         if (cursor.mode === 'search') {
@@ -147,20 +164,35 @@ export function syncRuntime(env: (name: string) => string | undefined, transport
           if(cursor.pageToken) params.set('pageToken',cursor.pageToken);
           const data = await get(c,`messages?${params}`); ids = (data.messages ?? []).map((m: { id:string })=>m.id); nextPageToken = data.nextPageToken;
         }
-        // A single history record may name more than 100 messages. Persist its
-        // remaining IDs before advancing to the next history page.
-        const rest = ids.slice(100);
+        const combinedIds = [...new Set([...retryIds, ...ids])];
+        // A single history record or combined retry batch may name more than
+        // 100 messages. Persist remaining IDs before advancing to the next page.
+        const rest = combinedIds.slice(100);
         const resume = { ...cursor, nextPageToken };
         const next: Cursor | null = rest.length ? { ...resume, pendingIds: rest } : nextPageToken ? { ...cursor, pageToken: nextPageToken } : null;
-        return { ...await messages(c,ids), next, resume: rest.length ? { ...resume, pendingIds: rest } : resume, historyId: cursor.targetHistory };
+        return { ...await messages(c,combinedIds), next, resume: rest.length ? { ...resume, pendingIds: rest } : resume, historyId: cursor.targetHistory };
       },
       async attachment(c,m,p: MimePart) {
         const data = await get<{data?:string;size?:number}>(c,`messages/${encodeURIComponent(m.id)}/attachments/${encodeURIComponent(p.body!.attachmentId!)}?fields=data,size`,MAX_ATTACHMENT_JSON_BYTES);
         if (typeof data.data !== 'string' || data.data.length > Math.ceil(MAX_ATTACHMENT_BYTES * 4 / 3) + 4 || !Number.isInteger(data.size) || data.size! > MAX_ATTACHMENT_BYTES) return new Uint8Array();
         try { return Uint8Array.from(atob(data.data.replaceAll('-','+').replaceAll('_','/')),ch=>ch.charCodeAt(0)); } catch { return new Uint8Array(); }
       },
-      async seen(c,m,a) { const r = await admin.from('gmail_imports').select('import_state').eq('connection_id',c.id).eq('gmail_message_id',m).eq('gmail_attachment_id',a).limit(1); if(r.error) throw new GmailSyncError(); return r.data.some(row => row.import_state !== 'failed'); },
-      async hasChecksum(c,sha) { const r = await admin.from('expense_documents').select('id').eq('user_id',c.userId).eq('sha256',sha).limit(1); if(r.error) throw new GmailSyncError(); return !!r.data.length; },
+      async seen(c,m,a) {
+        const reviewed = await admin.from('expenses').select('id').eq('gmail_connection_id',c.id).eq('gmail_message_id',m).neq('status','needs_review').limit(1);
+        if(reviewed.error) throw new GmailSyncError();
+        if(reviewed.data.length) return true;
+        const r = await admin.from('gmail_imports').select('import_state').eq('connection_id',c.id).eq('gmail_message_id',m).eq('gmail_attachment_id',a).limit(1);
+        if(r.error) throw new GmailSyncError();
+        return r.data.some(row => row.import_state !== 'failed');
+      },
+      async hasChecksum(c,sha) {
+        const r = await admin.from('expense_documents').select('id').eq('user_id',c.userId).eq('sha256',sha).limit(1);
+        if(r.error) throw new GmailSyncError();
+        if(r.data.length) return true;
+        const imp = await admin.from('gmail_imports').select('id').eq('connection_id',c.id).eq('sha256',sha).in('import_state',['needs_review','imported','excluded','duplicate']).limit(1);
+        if(imp.error) throw new GmailSyncError();
+        return !!imp.data.length;
+      },
       async insertExpense(c,candidate) {
         const docs = [];
         try {
@@ -183,6 +215,10 @@ export function syncRuntime(env: (name: string) => string | undefined, transport
       },
       async completeCandidate(c,messageId) { await rpc('complete_gmail_candidate',{ ...args(c), p_message_id:messageId }); },
       async recordItemError(c,messageId,attachmentId) { await rpc('record_gmail_item_error',{...args(c),p_message_id:messageId,p_attachment_id:attachmentId}); },
+      async clearItemError(c,messageId,attachmentId) {
+        await admin.from('gmail_imports').delete().eq('connection_id',c.id)
+          .eq('gmail_message_id',messageId).eq('gmail_attachment_id',attachmentId).eq('import_state','failed');
+      },
       async finish(c,cursor,summary,historyId) { await rpc('finish_gmail_sync',{ ...args(c),p_cursor:cursor,p_summary:summary,p_history_id:historyId ?? null }); token = undefined; grant = undefined; },
       async fail(c,revoked) { try { await rpc('fail_gmail_sync',{ ...args(c),p_revoked:revoked }); } finally { token = undefined; grant = undefined; } },
     };
